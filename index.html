@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-uP9UAr20kfUQvhaxx1WJvVKpn8GV5sxHZMU30uSgKw0='; style-src 'sha256-dEkYFbFpde5ylcvMKvwmYSitce4LsxZpk8laO5Q+9tc='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Open in Obsidian</title>
+<style>
+/* Version 0.1.1. o27 has no design system; colours are the browser's own
+   system colours, so light and dark follow the device. */
+:root { color-scheme: light dark; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  background: Canvas;
+  color: CanvasText;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 1.125rem;
+  line-height: 1.5;
+}
+main { max-width: 36rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+h1 { font-size: 1.375rem; margin: 0 0 1.25rem; }
+dl { margin: 0 0 1.5rem; }
+dt { font-weight: 600; }
+dd { margin: 0 0 0.75rem; overflow-wrap: anywhere; }
+.button {
+  display: block;
+  box-sizing: border-box;
+  min-height: 3.5rem;
+  padding: 0.875rem 1rem;
+  border: 3px solid currentColor;
+  border-radius: 0.5rem;
+  color: LinkText;
+  /* Keep the button text at 1.1667rem bold or larger: LinkText on Canvas
+     may be only about 4:1, which passes as large text only. */
+  font-size: 1.25rem;
+  font-weight: 700;
+  text-align: center;
+  text-decoration: none;
+}
+.button:active { background: LinkText; border-color: LinkText; color: Canvas; }
+.button:focus-visible { outline: 3px solid CanvasText; outline-offset: 3px; }
+.hint { margin: 0.75rem 0 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Open a note in Obsidian</h1>
+<section id="ok" hidden>
+<dl>
+<dt>Note</dt>
+<dd id="name"></dd>
+<dt id="part-label" hidden></dt>
+<dd id="part" hidden></dd>
+</dl>
+<a id="open" class="button">Open in Obsidian</a>
+<p class="hint">If nothing happens, open this page in Safari.</p>
+</section>
+<p id="error" role="alert" hidden></p>
+<noscript><p>This page needs JavaScript to read the link.</p></noscript>
+</main>
+<script>
+"use strict";
+var VAULT = "o27";
+var MAX_CHARS = 300;
+var PAGE_TITLE = "Open in Obsidian";
+var NEXT_STEP = "Go back to the app and ask for a new link.";
+/* C0 and C1 controls and DEL; the bidirectional marks and overrides
+   (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069); and
+   invisible characters: soft hyphen U+00AD, zero-width space U+200B,
+   line and paragraph separators U+2028 and U+2029, word joiner U+2060,
+   byte order mark U+FEFF. The zero-width joiner U+200D is allowed,
+   because joined emoji need it. */
+var CONTROL = /[\u{0}-\u{1F}\u{7F}-\u{9F}\u{AD}\u{61C}\u{200B}\u{200E}\u{200F}\u{2028}\u{2029}\u{202A}-\u{202E}\u{2060}\u{2066}-\u{2069}\u{FEFF}]/u;
+var NAME_FORBIDDEN = /[*"\\\/<>:|?#^\[\]]/;
+var HEADING_FORBIDDEN = /[\[\]|#]/;
+var BLOCK_ALLOWED = /^[A-Za-z0-9-]+$/;
+
+/* Percent-encode everything except letters, digits, "-", "." and "_". */
+function strictEncode(text) {
+  return encodeURIComponent(text).replace(/[!'()*~]/g, function (c) {
+    return "%" + c.charCodeAt(0).toString(16).toUpperCase();
+  });
+}
+
+/* encodeURIComponent throws on a lone surrogate; this returns null instead. */
+function tryEncode(text) {
+  try {
+    return strictEncode(text);
+  } catch (e) {
+    return null;
+  }
+}
+
+function charCount(text) {
+  return Array.from(text).length;
+}
+
+function fail(message) {
+  return { ok: false, error: message };
+}
+
+function checkName(name) {
+  if (name === "") return "No note is named in this link.";
+  if (charCount(name) > MAX_CHARS) return "The note name is too long.";
+  if (CONTROL.test(name)) return "The note name holds a control or invisible character.";
+  if (NAME_FORBIDDEN.test(name)) return "The note name holds a character a note name cannot have.";
+  if (name.charAt(0) === ".") return "The note name cannot start with a dot.";
+  return "";
+}
+
+function checkHeading(heading) {
+  if (heading === "") return "The heading after # is empty.";
+  if (charCount(heading) > MAX_CHARS) return "The heading is too long.";
+  if (CONTROL.test(heading)) return "The heading holds a control or invisible character.";
+  if (HEADING_FORBIDDEN.test(heading)) return "The heading holds a character a heading link cannot have.";
+  return "";
+}
+
+function checkBlock(block) {
+  if (block === "") return "The block id after #^ is empty.";
+  if (block.length > MAX_CHARS) return "The block id is too long.";
+  if (!BLOCK_ALLOWED.test(block)) return "A block id may hold only letters, digits and -.";
+  return "";
+}
+
+/* Reads a location.hash value and returns either
+   { ok: true, name, heading, block, target } or { ok: false, error }.
+   The target is always obsidian://open?vault=o27&file=<encoded>. */
+function parseLink(hash) {
+  var raw = typeof hash === "string" ? hash : "";
+  if (raw.charAt(0) === "#") raw = raw.slice(1);
+  if (raw === "") return fail("No note is named in this link.");
+  if (raw.indexOf("#") !== -1) return fail("The link holds a # sign that is not encoded.");
+
+  var decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch (e) {
+    return fail("The link is not encoded correctly.");
+  }
+
+  var cut = decoded.indexOf("#");
+  var name = cut === -1 ? decoded : decoded.slice(0, cut);
+  var rest = cut === -1 ? null : decoded.slice(cut + 1);
+
+  var problem = checkName(name);
+  if (problem) return fail(problem);
+
+  var encodedName = tryEncode(name);
+  if (encodedName === null) return fail("The link is not encoded correctly.");
+
+  var result = { ok: true, name: name, heading: null, block: null, target: "" };
+  var target = "obsidian://open?vault=" + VAULT + "&file=" + encodedName;
+
+  if (rest !== null) {
+    if (rest.indexOf("#") !== -1) return fail("The link holds more than one #.");
+    if (rest.charAt(0) === "^") {
+      var block = rest.slice(1);
+      problem = checkBlock(block);
+      if (problem) return fail(problem);
+      result.block = block;
+      target += "%23%5E" + block;
+    } else {
+      problem = checkHeading(rest);
+      if (problem) return fail(problem);
+      var encodedHeading = tryEncode(rest);
+      if (encodedHeading === null) return fail("The link is not encoded correctly.");
+      result.heading = rest;
+      target += "%23" + encodedHeading;
+    }
+  }
+
+  result.target = target;
+  return result;
+}
+
+function render() {
+  var result = parseLink(window.location.hash);
+  var ok = document.getElementById("ok");
+  var error = document.getElementById("error");
+  var open = document.getElementById("open");
+  var partLabel = document.getElementById("part-label");
+  var part = document.getElementById("part");
+
+  if (!result.ok) {
+    ok.hidden = true;
+    open.removeAttribute("href");
+    document.title = PAGE_TITLE;
+    error.textContent = "Cannot open this link. " + result.error + " " + NEXT_STEP;
+    error.hidden = false;
+    return;
+  }
+
+  error.hidden = true;
+  error.textContent = "";
+  document.getElementById("name").textContent = result.name;
+  if (result.heading !== null) {
+    partLabel.textContent = "Heading";
+    part.textContent = result.heading;
+  } else if (result.block !== null) {
+    partLabel.textContent = "Block";
+    part.textContent = "^" + result.block;
+  }
+  partLabel.hidden = part.hidden = result.heading === null && result.block === null;
+  open.href = result.target;
+  document.title = result.name + " - " + PAGE_TITLE;
+  ok.hidden = false;
+}
+
+if (typeof document !== "undefined") {
+  window.addEventListener("hashchange", render);
+  render();
+}
+</script>
+</body>
+</html>
